@@ -1,7 +1,7 @@
 #!/bin/bash
 set -u
 
-cd "$(dirname "$0")" || exit 1
+cd "$(dirname "$0")/.." || exit 1
 
 echo "========================================"
 echo "  Spegnimento e Pulizia Testbed"

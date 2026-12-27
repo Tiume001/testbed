@@ -5,14 +5,16 @@ Documento di riferimento passo-passo per progettare, implementare e spiegare l'a
 ---
 
 ## 0. Struttura base del repository (Completata)
-- `avvia.command`: avvia Docker Desktop (se chiuso), builda e avvia i container con `docker compose up -d --build`.
-- `clean.command`: spegne e rimuove i container e le reti con `docker compose down --remove-orphans`.
-- `push.command`: esegue `git add`, `commit` e `push` automatico verso `https://github.com/Tiume001/testbed.git`.
+**Perché si fa:** per gestire l'intero laboratorio con un doppio clic e mantenere pulita la repository pubblica su GitHub (evitando file temporanei o di sistema).
+
+- `script shell/avvia.command`: avvia Docker Desktop (se chiuso), builda e avvia i container con `docker compose up -d --build`.
+- `script shell/clean.command`: spegne e rimuove i container e le reti con `docker compose down --remove-orphans`.
+- `script shell/push.command`: esegue `git add`, `commit` e `push` automatico verso `https://github.com/Tiume001/testbed.git`.
 - `.gitignore`: esclude file di sistema macOS (`.DS_Store`), cache Python, ambienti virtuali, `.env` e log temporanei.
 
 ---
 
-## 1. Architettura Docker: 5 Nodi e 4 Reti (Prossimo passo)
+## 1. Architettura Docker: 5 Nodi e 4 Reti
 Per mantenere il progetto essenziale (senza dashboard web/orchestratore), l'infrastruttura è composta da **5 container (i 5 nodi di rete)** collegati da **4 reti Docker** isolate con subnet statiche.
 
 ### I 5 Nodi (Container)
@@ -48,6 +50,8 @@ hq-server (10.10.1.10)
 ---
 
 ## 2. Fase 1 Completata — `docker-compose.yml`
+**Perché si fa:** `docker-compose.yml` serve a definire e collegare tutti i 5 nodi e le 4 reti virtuali in un unico file, così Docker crea l'intera topologia di rete con IP fissi e un solo comando.
+
 È stato definito il file [`docker-compose.yml`](file:///Users/mattiascarpa/Desktop/testbed/docker-compose.yml) con i 5 servizi e le 4 reti Docker:
 - **Routing sui nodi intermedi**: `wan-router`, `hq-gateway` e `branch-gateway` usano `net.ipv4.ip_forward: 1` (per instradare pacchetti tra le reti) e `privileged: true` (per `tc netem`, tunnel SD-WAN e IPsec).
 - **Routing sugli endpoint**: `branch-client` e `hq-server` usano `cap_add: [NET_ADMIN]` per sostituire il gateway di default Docker (`.254`) con il rispettivo gateway LAN (`.1`).
@@ -56,12 +60,121 @@ hq-server (10.10.1.10)
 
 ---
 
-## 3. Roadmap delle Fasi Successive (Da completare man mano)
-- [x] **Fase 1 — `docker-compose.yml`**: definizione dei 5 servizi e delle 4 reti.
-- [ ] **Fase 2 — `Dockerfile` ed `entrypoint.sh`**: installazione tool di rete (`iproute2`, `iputils-ping`, `strongswan`, ecc.) e configurazione del routing base (underlay).
-- [ ] **Fase 3 — Emulazione WAN (`tc netem`)**: configurazione di ritardi, packet loss, banda e link down su `wan-router`.
-- [ ] **Fase 4 — Scenari A e B**:
-  - Scenario A: Legacy IPsec Active/Passive (`wan1_net` primario, failover su `wan2_net` solo a link down).
-  - Scenario B: SD-WAN Overlay Active/Active con tunnel separati e switch automatico su violazione SLA (40 ms).
-- [ ] **Fase 5 — Benchmark e raccolta dati**: cattura di 120 singoli ping (ogni `0.2 s` per `24 s`) nelle 4 finestre (`0–4 s` Baseline, `4–10 s` Brownout, `10–16 s` Down, `16–24 s` Ripristino) + campionamento `active_path`.
-- [ ] **Fase 6 — Grafici (`matplotlib`)**: generazione dei 3 grafici per-ping (`delay`, `loss`, `both`).
+## 3. Fase 2 Completata — `Dockerfile`, `entrypoint.sh`, IPsec e Agenti SD-WAN
+**Perché si fa:** il `Dockerfile` serve a costruire il sistema operativo di ogni singolo nodo (partendo da `debian:bookworm-slim`, con `DEBIAN_FRONTEND=noninteractive` per non chiedere conferme), scaricare solo i pacchetti di rete necessari, copiare le configurazioni e lanciare automaticamente `/entrypoint.sh` all'avvio per configurare le rotte e aprire le connessioni.
+
+### Nodi base completati (`branch/client`, `hq/server`, `wan`)
+Scaricano solo i 4 pacchetti essenziali:
+- **`iproute2`**: fornisce i comandi `ip` (interfacce, rotte e tunnel) e `tc` (Traffic Control / `netem`, usato su `wan-router` per emulare ritardo, packet loss e banda).
+- **`iptables`**: permette di gestire le regole firewall e abilitare il transito (`FORWARD`) dei pacchetti.
+- **`iputils-ping`**: fornisce `ping`, strumento principale per misurare RTT e pacchetti persi.
+- **`procps`**: fornisce `ps`, `pgrep` e `pkill` per monitorare o fermare i processi dentro i container.
+
+### Gateway completati (`branch/gateway`, `hq/gateway`)
+Oltre ai 4 pacchetti base, installano:
+- **`strongswan`**, **`strongswan-pki`**, **`libstrongswan-standard-plugins`**, **`libstrongswan-extra-plugins`**, **`libcharon-extra-plugins`**: il software VPN IPsec (IKEv2) e i relativi plugin crittografici per i tunnel tra filiale e sede centrale.
+- **`kmod`**: utility per i moduli kernel usata da strongSwan.
+- Copiano inoltre `ipsec.conf` e `ipsec.secrets` (con permessi `chmod 600` su `ipsec.secrets`).
+
+### Script `entrypoint.sh` completati (Perché servono e come si collegano ai `Dockerfile`)
+- **Collegamento con `Dockerfile` e `docker-compose.yml`:**
+  1. Ogni `Dockerfile` copia lo script (`COPY entrypoint.sh /entrypoint.sh`), lo rende eseguibile e imposta `ENTRYPOINT ["/entrypoint.sh"]`, così Docker lo avvia automaticamente appena parte il container.
+  2. In `docker-compose.yml` lo stesso file viene anche montato come volume `:ro` (`./.../entrypoint.sh:/entrypoint.sh:ro`): in questo modo se modifichi uno script non devi ricostruire l'immagine (basta che il file sul Mac abbia i permessi `chmod +x`).
+- **Cosa fa ogni gruppo di `entrypoint.sh`:**
+  - **Client e Server (`branch/client`, `hq/server`):** non creano i cavi virtuali (ci pensa già Docker), ma cancellano il gateway di default `.254` messo da Docker e impostano come gateway il proprio router LAN (`10.20.1.1` o `10.10.1.1`). Così qualsiasi pacchetto in uscita passa obbligatoriamente dal gateway.
+  - **Gateway (`branch/gateway`, `hq/gateway`):** fanno da porta tra LAN e WAN: impostano **WAN 1** come linea primaria (`metric 10`) e **WAN 2** come secondaria (`metric 20`), forzano con le rotte `/32` il passaggio da `wan-router`, adattano l'MSS TCP per i tunnel e avviano **strongSwan** (`ipsec start`).
+  - **WAN Router (`wan`):** è il nodo intermediario centrale (ISP) attraversato da tutto il traffico WAN; abilita l'inoltro tra `wan1_net` e `wan2_net` e applica con `tc netem` i valori di partenza (WAN 1: `5ms`, `100mbit`; WAN 2: `35ms`, `25mbit`).
+- **Spiegazione sintetica dei comandi principali:**
+  - **`ip_forward=1` e `iptables -P FORWARD ACCEPT`:** trasformano il container in un **router**, permettendogli di inoltrare pacchetti tra le interfacce.
+  - **Multi-homing (`rp_filter=2`):** avendo 2 reti WAN collegate, evita che Linux scarti i pacchetti se entrano da una WAN mentre la rotta preferita punta all'altra.
+  - **Bloccare ICMP redirect (`send_redirects=0` / `accept_redirects=0`):** impedisce ai gateway di parlarsi direttamente saltando `wan-router`, così tutto il traffico passa sempre da `tc netem`.
+  - **Rotte `/32` via `.1`:** forzano esplicitamente ogni pacchetto tra `branch-gateway` e `hq-gateway` a passare attraverso `wan-router` (`.1`).
+  - **`TCPMSS --clamp-mss-to-pmtu`:** riduce la dimensione dei pacchetti TCP per far spazio alle intestazioni dei tunnel IPsec/GRE senza frammentazione.
+  - **`trap ...` + `tail -f /dev/null & wait $!`:** tiene acceso il container senza consumare CPU e lo chiude in modo pulito con `clean.command`.
+
+### Configurazione IPsec (`ipsec.conf` e `ipsec.secrets`) completata
+- **Perché servono:** configurano strongSwan sui due gateway per autenticare i tunnel e gestire entrambe le architetture messe a confronto:
+  - **`ipsec.secrets`:** contiene la chiave condivisa (**PSK**) usata da filiale e sede centrale per riconoscersi (permessi `600` obbligatori per sicurezza).
+  - **`ipsec.conf` — Scenario A (`type=tunnel`):** definisce il tunnel primario su WAN 1 (`auto=start` sulla filiale, `auto=add` su HQ) e il backup passivo su WAN 2 (`auto=add`), che interviene solo con *Dead Peer Detection* (`dpd`) quando WAN 1 cade.
+  - **`ipsec.conf` — Scenario B (`type=transport`):** definisce due connessioni IPsec in modalità trasporto (`sdwan-wan1`, `sdwan-wan2`) per cifrare i pacchetti GRE (protocollo `47`) sopra entrambi i link WAN contemporaneamente.
+- **Perché in Scenario A si usa `tunnel` e in Scenario B `transport` (utile per il Capitolo 3):**
+  - **IPsec classico (`type=tunnel`):** il tunnel IPsec gestisce direttamente il traffico tra le due LAN su una sola linea attiva alla volta (Active/Passive). Per cambiare WAN bisogna abbattere il tunnel sulla linea guasta e rinegoziarne uno nuovo sulla seconda linea, quindi lo switch avviene solo quando il collegamento cade del tutto (non se aumenta solo il ritardo o il packet loss).
+  - **SD-WAN Overlay (`GRE` + `type=transport`):** si separano il routing e la cifratura. Prima si creano due interfacce virtuali GRE sempre attive in parallelo (`sdwan-tun1` su WAN 1 e `sdwan-tun2` su WAN 2, Active/Active); poi IPsec in modalità `transport` cifra solo il traffico GRE tra i gateway. In questo modo l'agente SD-WAN può misurare di continuo la qualità di entrambe le linee e spostare il traffico su WAN 2 con un semplice cambio di rotta (`ip route replace`) non appena WAN 1 viola la soglia SLA, senza dover rinegoziare IPsec.
+
+### Agenti SD-WAN (`sdwan_agent.sh` e `sdwan_agent_hq.sh`) completati
+- **Perché servono:** in modalità SD-WAN (Scenario B), i due tunnel GRE (`sdwan-tun1` e `sdwan-tun2`) sono sempre accesi in parallelo. Gli agenti controllano di continuo quale linea sta rispettando la qualità richiesta (SLA) e spostano il traffico di conseguenza:
+  - **Sonde parallele (ogni `0.3 s`):** inviano un `ping` con timeout breve (`0.45 s`) contemporaneamente su entrambi i tunnel per misurare subito ritardo (`RTT`) e pacchetti persi.
+  - **Finestra mobile + soglia SLA (`40 ms`, `1%` loss):** se WAN 1 supera `40 ms` o perde pacchetti, l'agente sposta istantaneamente la rotta su `sdwan-tun2` con `ip route replace`.
+  - **Isteresi (`3` sonde sane consecutive):** quando WAN 1 torna normale, l'agente aspetta 3 controlli positivi di fila prima di riportare il traffico su WAN 1, evitando continui avanti-indietro (*flapping*).
+  - **Simmetria (`sdwan_agent_hq.sh`):** fa lo stesso controllo sul gateway HQ così sia l'andata sia il ritorno usano la stessa WAN (evitando percorsi asimmetrici).
+
+> Tutti i file referenziati da `docker-compose.yml` sono ora presenti: il testbed è pronto per essere avviato e verificato con `script shell/avvia.command`.
+
+---
+
+## 4. Parametri Tecnici e Specifiche di Controllo (Riferimento rapido)
+Tabella riassuntiva di tutti i valori numerici configurati nel testbed, utile per l'esposizione e il Capitolo 3 della tesi:
+
+### A) Linee WAN Baseline (`wan/entrypoint.sh`)
+| Linea | Rete | Delay per direzione | RTT atteso | Banda (`rate`) | Coda (`limit`) | Packet loss |
+|---|---|---|---|---|---|---|
+| **WAN 1** (primaria) | `wan1_net` (`198.51.100.0/24`) | `5 ms` (andata + ritorno = ~10 ms) | ~`10 ms` | `100 Mbit/s` | `100` pacchetti (evita code lunghe/bufferbloat) | `0%` |
+| **WAN 2** (backup) | `wan2_net` (`203.0.113.0/24`) | `35 ms` (andata + ritorno = ~70 ms) | ~`70 ms` | `25 Mbit/s` | default | `0%` |
+
+### B) Scenario A — Legacy IPsec (`ipsec.conf`)
+| Parametro | Valore | A cosa serve (in parole semplici) |
+|---|---|---|
+| Modalità | `type=tunnel`, Active/Passive | Un solo tunnel attivo alla volta (`WAN 1` primario, `WAN 2` spento in standby) |
+| Scambio chiavi | `IKEv2` + `PSK` (`ipsec.secrets`) | Negozia il tunnel cifrato usando la chiave condivisa tra filiale e HQ |
+| Cifratura | `AES-256/128` + `SHA-256` (`modp2048`) | Protezione standard IPsec per i pacchetti tra le due LAN |
+| **DPD (`dpddelay` / `dpdtimeout`)** | `5 s` / `25 s` | *Dead Peer Detection*: ogni `5 s` controlla se l'altro gateway risponde; dopo `25 s` senza risposta dichiara morta la linea. **Non rileva** ritardi o loss parziali |
+| **MOBIKE (`mobike=no`)** | Disabilitato | Evita che strongSwan cambi IP in automatico; il failover resta esplicito e controllabile nel test |
+
+### C) Scenario B — Agente SD-WAN (`sdwan_agent.sh` e `sdwan_agent_hq.sh`)
+| Parametro | Valore | A cosa serve (in parole semplici) |
+|---|---|---|
+| **Intervallo sonde (`PROBE_INTERVAL`)** | **`0.3 s`** (300 ms) | Ogni `0.3 s` manda un piccolo ping di controllo in parallelo su entrambe le WAN per accorgersi subito se la linea peggiora |
+| **Timeout singola sonda (`-W`)** | **`0.45 s`** (450 ms) | Se una sonda non torna entro `0.45 s` viene considerata persa: serve per reagire in meno di 1 secondo invece di aspettare secondi interi |
+| **Soglia massima RTT (`SLA_MAX_RTT`)** | **`40.0 ms`** | Limite massimo di ritardo accettabile su WAN 1 (che di base fa ~10 ms). Se nel brownout sale a `+60 ms` (~120–130 ms RTT), supera `40 ms` e scatta subito lo switch su WAN 2 (che sta a ~70 ms) |
+| **Soglia massima Loss (`SLA_MAX_LOSS`)** | **`1.0%`** (e `0` drop consecutivi) | Tolleranza quasi zero alle perdite su WAN 1: appena si perde anche 1 pacchetto (o nel test `20%` loss), l'agente sposta subito il traffico su WAN 2 |
+| **Finestra mobile (`LOSS_WINDOW`)** | **`10` sonde** | Calcola la % di pacchetti persi guardando solo le **ultime 10 sonde** (~3 secondi): così rileva sia una perdita improvvisa sia quando la linea è tornata pulita |
+| **Isteresi ripristino (`HYSTERESIS_TARGET`)** | **`3` sonde sane consecutive** | Quando WAN 1 torna OK, aspetta **3 sonde buone di fila** (~1 secondo) prima di rientrare da WAN 2: evita continui rimbalzi (*flapping*) se la linea è instabile |
+| **Soglia tolleranza WAN 2 (`SLA2_OK`)** | `loss <= 5.0%`, `< 2` drop consecutivi | Verifica solo che WAN 2 sia raggiungibile e non perda troppi pacchetti (non le mette il limite di `40 ms` perché di base WAN 2 viaggia già a ~70 ms) |
+| **Tunnel Overlay** | `GRE` + IPsec `type=transport` (`proto 47`) | Tiene sempre attive due interfacce virtuali cifrate (`10.100.1.0/30` e `10.100.2.0/30`), così basta cambiare una rotta per spostare il traffico |
+
+### D) Specifiche dei Test Benchmark (Fase 5)
+| Parametro | Valore | A cosa serve (in parole semplici) |
+|---|---|---|
+| **Ping per scenario** | **`120` ping** (`1` ogni `0.2 s`, timeout `1 s`) | Misura la qualità istante per istante per **`24 s`** senza fare medie, così nei grafici si vede ogni singolo ritardo o buco |
+| **Campionamento percorso** | Ogni **`0.15 s`** su `branch-gateway` | Controlla nel kernel quale linea sta effettivamente usando il traffico (`WAN1`, `WAN2` o `NONE`) per colorare i punti e la barra sotto il grafico |
+| **Finestra 1 (`0 – 4 s`)** | Baseline | Verifica il comportamento normale su WAN 1 (~10 ms, 0% loss) |
+| **Finestra 2 (`4 – 10 s`)** | Brownout WAN 1 | Simula una linea degradata ma ancora viva (`+60 ms` delay, `20%` loss, o entrambi): mostra che IPsec resta bloccato su WAN 1 mentre SD-WAN scarta su WAN 2 |
+| **Finestra 3 (`10 – 16 s`)** | Caduta linea WAN 1 | Simula il guasto totale (`100%` loss): mostra i ping persi da IPsec durante il failover vs zero perdite di SD-WAN (già su WAN 2) |
+| **Finestra 4 (`16 – 24 s`)** | Ripristino | WAN 1 torna normale: mostra il rientro controllato (con isteresi in SD-WAN) verso la linea veloce |
+
+---
+
+## 5. Riassunto e Roadmap (A cosa serve ogni passaggio)
+Questa scaletta riassume tutti gli step del progetto in ordine logico, così da poter spiegare chiaramente cosa fa ogni pezzo e perché è necessario:
+
+- [x] **Fase 0 — Script di automazione e `.gitignore`**
+  - *Cosa facciamo:* `avvia.command`, `clean.command`, `push.command` (in `script shell/`) e `.gitignore`.
+  - *A cosa serve:* avviare/spegnere l'intero laboratorio con un doppio clic, tenere pulito il repository pubblico su GitHub ed evitare di caricare file inutili (es. `.DS_Store`).
+- [x] **Fase 1 — Topologia di rete (`docker-compose.yml`)**
+  - *Cosa facciamo:* definiamo i 5 nodi (`branch-client`, `branch-gateway`, `wan-router`, `hq-gateway`, `hq-server`) e le 4 reti (`branch_lan`, `wan1_net`, `wan2_net`, `hq_lan`) con IP statici.
+  - *A cosa serve:* crea l'infrastruttura virtuale completa (una filiale, una sede centrale e due collegamenti WAN separati che passano dal router ISP centrale).
+- [x] **Fase 2 — Immagini dei nodi (`Dockerfile`) e avvio rete (`entrypoint.sh`)**
+  - *Cosa facciamo:* installiamo in ogni container solo i programmi di rete necessari (`iproute2`, `iptables`, `iputils-ping`, `procps`, più `strongswan` sui gateway) e scriviamo gli script di avvio.
+  - *A cosa serve:* prepara "il sistema operativo" dei nodi e imposta le rotte di base in modo che client e server possano comunicare passando davvero attraverso `wan-router` (underlay funzionante).
+- [ ] **Fase 3 — Emulazione dei difetti WAN (`tc netem` su `wan-router`)**
+  - *Cosa facciamo:* uno script che applica a `wan-router` ritardo (`delay`), perdita pacchetti (`loss`), limite di banda o caduta totale (`down`) su WAN 1 e WAN 2.
+  - *A cosa serve:* trasforma le due reti Docker perfette in due collegamenti WAN realistici (WAN 1 veloce tipo fibra ~10 ms, WAN 2 lenta tipo FTTC/4G ~70 ms) e permette di simulare guasti e degradazioni (brownout).
+- [ ] **Fase 4 — Configurazione Scenario A (IPsec) e Scenario B (SD-WAN)**
+  - *Cosa facciamo:* configuriamo `ipsec.conf` / `ipsec.secrets` per il confronto legacy Active/Passive (Scenario A) e i due tunnel overlay + agente SLA (soglia 40 ms) per lo Scenario B.
+  - *A cosa serve:* mette a confronto il comportamento tradizionale (che cambia linea solo quando il link cade del tutto) con l'approccio SD-WAN (che sposta il traffico su WAN 2 appena la qualità scende sotto la soglia SLA).
+- [ ] **Fase 5 — Esecuzione Benchmark e raccolta dati**
+  - *Cosa facciamo:* lanciamo una sequenza automatica di 120 ping (1 ogni `0.2 s` per `24 s`) attraversando 4 fasi (`0–4 s` Baseline, `4–10 s` Brownout, `10–16 s` Caduta WAN 1, `16–24 s` Ripristino) salvando RTT, pacchetti persi e percorso usato (`WAN1`/`WAN2`/`NONE`) in CSV.
+  - *A cosa serve:* produce misure oggettive e riproducibili istante per istante, senza medie che nasconderebbero i buchi di connettività.
+- [ ] **Fase 6 — Generazione dei grafici (`matplotlib`)**
+  - *Cosa facciamo:* uno script Python legge i 3 CSV (`delay`, `loss`, `both`) e genera i 3 grafici comparativi Scenario A vs Scenario B.
+  - *A cosa serve:* visualizza in modo immediato la differenza tra IPsec legacy e SD-WAN su ritardo, pacchetti persi e tempi di reazione.
