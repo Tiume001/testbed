@@ -1,0 +1,134 @@
+services: # Nodi
+
+  branch-client: # NODO 1 : Endpoint filiale che genera traffico/ping verso HQ
+    build:
+      context: ./branch/client # Cartella dove Docker cerca il Dockerfile del client
+      dockerfile: Dockerfile # Nome del file di istruzioni per costruire l'immagine
+    container_name: branch-client # Nome del nodo su docker
+    cap_add:
+      - NET_ADMIN # Serve per poter modificare la tabella di routing (es. impostare il gateway 10.20.1.1)
+    networks:
+      branch_lan: # Rete utilizzata dal nodo: branch-client
+        ipv4_address: 10.20.1.10 # l'ultimo 10 va bene perche 10 > 0 AND 10 < 255 che sono gli ip usabili
+    volumes: # Per montare entrypoint.sh così da non dover ricostruire l'immagine ogni volta che modifico uno script
+      - ./branch/client/entrypoint.sh:/entrypoint.sh:ro # :ro = sola lettura dentro il container
+    depends_on: # Per ordinare l'avvio: parte dopo che il suo gateway è stato creato
+      - branch-gateway
+    restart: unless-stopped # Riavvia il nodo se crasha, ma resta spento se lo fermo io con clean.command
+
+  branch-gateway: # NODO 2 : Router/Gateway filiale (gestisce tunnel IPsec / SD-WAN)
+    build:
+      context: ./branch/gateway # Cartella dove Docker cerca il Dockerfile del gateway filiale
+      dockerfile: Dockerfile
+    container_name: branch-gateway # Nome del nodo su docker
+    privileged: true # Permette di gestire interfacce virtuali, tunnel GRE/SD-WAN e regole IPsec nel kernel
+    sysctls:
+      net.ipv4.ip_forward: 1 # Abilita l'inoltro dei pacchetti IP tra branch_lan e le due reti WAN
+    networks:
+      branch_lan: # Rete interna della filiale condivisa con branch-client
+        ipv4_address: 10.20.1.1 # .1 è l'IP classico del gateway nella LAN filiale
+      wan1_net: # Interfaccia collegata alla prima linea WAN (FTTH)
+        ipv4_address: 198.51.100.20 # .20 identifica il branch-gateway sulle reti WAN
+      wan2_net: # Interfaccia collegata alla seconda linea WAN (FTTC)
+        ipv4_address: 203.0.113.20 # Stesso suffisso .20 anche su WAN 2 per coerenza
+    volumes: # Monta script e configurazioni in sola lettura per modificarli senza rifare la build
+      - ./branch/gateway/entrypoint.sh:/entrypoint.sh:ro
+      - ./branch/gateway/sdwan_agent.sh:/usr/local/bin/sdwan_agent.sh:ro
+      - ./branch/gateway/ipsec.conf:/etc/ipsec.conf:ro
+    depends_on: # Per ordinare l'avvio: parte dopo wan-router e hq-gateway
+      - wan-router
+      - hq-gateway
+    restart: unless-stopped
+
+  wan-router: # NODO 3 : Router ISP centrale su cui si applica tc netem
+    build:
+      context: ./wan # Cartella dove Docker cerca il Dockerfile del router WAN
+      dockerfile: Dockerfile
+    container_name: wan-router # Nome del nodo su docker
+    privileged: true # Necessario per applicare tc netem (delay, loss, limite banda) sulle interfacce di rete
+    sysctls:
+      net.ipv4.ip_forward: 1 # Abilita il routing tra le interfacce WAN
+    networks:
+      wan1_net: # Interfaccia lato WAN 1 (FTTH)
+        ipv4_address: 198.51.100.1 # .1 è il router centrale visto dai gateway su WAN 1
+      wan2_net: # Interfaccia lato WAN 2 (FTTC)
+        ipv4_address: 203.0.113.1 # .1 è il router centrale visto dai gateway su WAN 2
+    volumes: # Script di avvio montato in sola lettura
+      - ./wan/entrypoint.sh:/entrypoint.sh:ro
+    restart: unless-stopped
+
+  hq-gateway: # NODO 4 : Router/Gateway sede centrale (termina tunnel IPsec / SD-WAN)
+    build:
+      context: ./hq/gateway # Cartella dove Docker cerca il Dockerfile del gateway HQ
+      dockerfile: Dockerfile
+    container_name: hq-gateway # Nome del nodo su docker
+    privileged: true # Necessario per gestire tunnel IPsec/SD-WAN nel kernel Linux
+    sysctls:
+      net.ipv4.ip_forward: 1 # Abilita l'inoltro dei pacchetti IP tra le due reti WAN e hq_lan
+    networks:
+      wan1_net: # Interfaccia collegata alla prima linea WAN (FTTH)
+        ipv4_address: 198.51.100.10 # .10 identifica l'hq-gateway sulle reti WAN
+      wan2_net: # Interfaccia collegata alla seconda linea WAN (FTTC)
+        ipv4_address: 203.0.113.10 # Stesso suffisso .10 anche su WAN 2 per coerenza
+      hq_lan: # Rete interna della sede centrale condivisa con hq-server
+        ipv4_address: 10.10.1.1 # .1 è l'IP del gateway nella LAN HQ
+    volumes: # Monta script e configurazioni HQ in sola lettura
+      - ./hq/gateway/entrypoint.sh:/entrypoint.sh:ro
+      - ./hq/gateway/sdwan_agent_hq.sh:/usr/local/bin/sdwan_agent_hq.sh:ro
+      - ./hq/gateway/ipsec.conf:/etc/ipsec.conf:ro
+    depends_on: # Parte dopo che il router WAN centrale è stato creato
+      - wan-router
+    restart: unless-stopped
+
+  hq-server: # NODO 5 : Endpoint applicativo HQ (destinazione dei ping)
+    build:
+      context: ./hq/server # Cartella dove Docker cerca il Dockerfile del server HQ
+      dockerfile: Dockerfile
+    container_name: hq-server # Nome del nodo su docker
+    cap_add:
+      - NET_ADMIN # Serve per impostare la default route verso hq-gateway (10.10.1.1)
+    networks:
+      hq_lan: # Rete utilizzata dal nodo: hq-server
+        ipv4_address: 10.10.1.10 # .10 identifica il server finale nella LAN HQ
+    volumes: # Script di avvio montato in sola lettura
+      - ./hq/server/entrypoint.sh:/entrypoint.sh:ro
+    depends_on: # Parte dopo che il gateway HQ è stato creato
+      - hq-gateway
+    restart: unless-stopped
+
+#---------------------------------------------------------------------------------------------------------------------------------
+#---------------------------------------------------------------------------------------------------------------------------------
+
+networks: # Reti che interconnettono i nodi
+
+  branch_lan: # RETE 1 : LAN interna della filiale (branch-client <-> branch-gateway)
+    name: branch_lan # Nome fisso della rete in Docker (evita prefissi automatici)
+    ipam: # Gestione indirizzi IP della rete
+      driver: default
+      config:
+        - subnet: 10.20.1.0/24 # Avendo questa subnet, gli ip disponibili sono 254 (da 10.20.1.1 a 10.20.1.254)
+          gateway: 10.20.1.254 # IP riservato al bridge Docker dell'host, così .1 e .10 restano liberi per i nodi
+
+  wan1_net: # RETE 2 : il primo collegamento WAN via FTTH (veloce: ~10 ms RTT, 100 Mbit/s)
+    name: wan1_net
+    ipam:
+      driver: default
+      config:
+        - subnet: 198.51.100.0/24 # Subnet pubblica di test RFC 5737 per simulare WAN 1
+          gateway: 198.51.100.254 # IP riservato al bridge Docker, lascia liberi .1 (router), .10 (hq), .20 (branch)
+
+  wan2_net: # RETE 3 : secondo collegamento WAN via FTTC (più lenta: ~70 ms RTT, 25 Mbit/s)
+    name: wan2_net
+    ipam:
+      driver: default
+      config:
+        - subnet: 203.0.113.0/24 # Subnet pubblica di test RFC 5737 per simulare WAN 2
+          gateway: 203.0.113.254 # IP riservato al bridge Docker, lascia liberi .1 (router), .10 (hq), .20 (branch)
+
+  hq_lan: # RETE 4 : LAN interna HQ (hq-gateway <-> hq-server)
+    name: hq_lan
+    ipam:
+      driver: default
+      config:
+        - subnet: 10.10.1.0/24 # Subnet della sede centrale (da 10.10.1.1 a 10.10.1.254)
+          gateway: 10.10.1.254 # IP riservato al bridge Docker, lascia liberi .1 (gateway) e .10 (server)
