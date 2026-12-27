@@ -1,0 +1,7 @@
+test_key,test_label,scenario,pings_sent,pings_received,pings_lost,loss_pct,rtt_min_ms,rtt_max_ms,brownout_lost,linkdown_lost,wan2_pings
+delay,1. Solo Delay (+60ms),Scenario A (Legacy IPsec),120,103,17,14.2,10.5,131.0,0,17,16
+delay,1. Solo Delay (+60ms),Scenario B (SD-WAN Overlay),120,120,0,0.0,10.3,121.0,0,0,83
+loss,2. Solo Loss (20%),Scenario A (Legacy IPsec),120,88,32,26.7,10.7,80.7,14,17,22
+loss,2. Solo Loss (20%),Scenario B (SD-WAN Overlay),120,117,3,2.5,10.4,80.8,3,0,75
+both,"3. Delay + Loss (+60ms, 20%)",Scenario A (Legacy IPsec),120,93,27,22.5,10.3,131.0,9,17,22
+both,"3. Delay + Loss (+60ms, 20%)",Scenario B (SD-WAN Overlay),120,119,1,0.8,10.3,80.9,1,0,86
