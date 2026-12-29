@@ -218,3 +218,38 @@ Questa scaletta riassume tutti gli step del progetto in ordine logico, così da 
 - [x] **Fase 6 — Generazione dei grafici (`matplotlib`)**
   - *Cosa facciamo:* uno script Python legge i 3 CSV (`delay`, `loss`, `both`) e genera i 3 grafici comparativi Scenario A vs Scenario B.
   - *A cosa serve:* visualizza in modo immediato la differenza tra IPsec legacy e SD-WAN su ritardo, pacchetti persi e tempi di reazione.
+
+---
+
+## 9. Regole Esplicite di Cambio Collegamento e Riscontro nei Grafici
+Questa sezione formalizza le regole esatte con cui avviene il passaggio tra `WAN 1` e `WAN 2` nei due scenari, così da poterle ritrovare direttamente nei tre grafici (`results/plots/`):
+
+### Scenario A — Legacy IPsec (`ipsec.conf` + `run_benchmark.sh`)
+- **Regola unica di switch (`WAN 1 → WAN 2`)**: avviene **solo alla caduta totale del collegamento (`100%` loss)**.
+  - Nessuna regola su RTT o packet loss parziale: durante la fase di `Brownout` (`4–10 s`), il tunnel IPsec rimane su `WAN 1` anche con RTT oltre `120 ms` (Test 1 e 3) o con `20%` di loss (Test 2 e 3).
+  - Nella fase `Caduta Linea WAN 1` (`10–16 s`), il failover su `WAN 2` avviene dopo il rilevamento del link down (`3 s` nel benchmark, cioè intorno a `t ≈ 13.4–13.6 s`, con `17` ping persi), e il rientro su `WAN 1` avviene dopo il ripristino (`t ≈ 16.8–17.8 s`).
+  - La linea a `40 ms` visibile nel pannello A è solo un **riferimento visivo** per il confronto con lo Scenario B e non è monitorata da IPsec.
+
+### Scenario B — SD-WAN Overlay (`sdwan_agent.sh` e `sdwan_agent_hq.sh`)
+Entrambi i gateway inviano sonde parallele ogni **`0.3 s`** (`timeout = 0.45 s`) su `sdwan-tun1` (WAN 1) e `sdwan-tun2` (WAN 2), mantenendo una finestra mobile sulle ultime **`10` sonde** (~`3 s`):
+
+| Transizione | Condizione esatta nel codice (`SLA1_OK`, `SLA2_OK`) | Effetto visibile nei grafici |
+|---|---|---|
+| **Switch `WAN 1 → WAN 2`** | `CURRENT_PATH = WAN1` e `SLA1_OK == 0`, cioè **almeno una** tra:<br>1) `RTT1 >= 40.0 ms` (`SLA_MAX_RTT`)<br>2) `LOSS1 > 1.0%` (`SLA_MAX_LOSS`, quindi **≥ 1 sonda persa su 10**)<br>3) `CONSEC_LOSS1 > 0` o timeout (`RTT1 >= 900 ms`)<br>*con `WAN 2` sana (`RTT2 < 900 ms`, `LOSS2 <= 5.0%`, `< 2` loss consecutive) o migliore di `WAN 1`.* | - **Test 1 (Solo Delay)**: al primo ping con `121.0 ms` (`t = 4.2 s`), scatta la regola `RTT ≥ 40 ms` → a `t = 4.4 s` il traffico è già su WAN 2 (`0` persi).<br>- **Test 2 (Solo Loss)**: RTT resta `< 40 ms`, ma le sonde perse nei primi secondi di brownout attivano `Loss > 1%` → switch su WAN 2 a `t = 6.2 s` (`3` ping persi; i 2–3 punti a `~42 ms` sono il breve transitorio asimmetrico tra Branch e HQ).<br>- **Test 3 (Delay + Loss)**: scattano entrambe le regole → switch immediato a `t = 4.4 s` (`1` ping perso). |
+| **Rientro `WAN 2 → WAN 1`** | `CURRENT_PATH = WAN2` e `SLA1_OK == 1` (`RTT1 < 40.0 ms` **E** `LOSS1 <= 1.0%` **E** `CONSEC_LOSS1 == 0`) per **`HYSTERESIS_TARGET = 3` sonde consecutive**. | Dopo il ripristino (`t = 16.0 s`), la finestra da `10` sonde di WAN 1 contiene ancora le perdite della fase `Link_Down` (`10–16 s`). Servono quindi `10` sonde sane per azzerare `LOSS1` (`0/10 = 0.0% <= 1.0%`) più ulteriori `2` sonde per completare le `3` verifiche consecutive: ecco perché in tutti e 3 i grafici lo Scenario B rientra su WAN 1 intorno a **`t ≈ 21.0–21.6 s`** (~`5 s` dopo `t = 16.0 s`). |
+| **Fallback `WAN 2 → WAN 1`** | Se su `WAN 2` con `SLA1_OK == 0`, rientra su `WAN 1` solo se `WAN 2` cade (`SLA2_OK == 0` e `CONSEC_LOSS2 >= 2`) e `WAN 1` risponde (`CONSEC_LOSS1 == 0`). | Non attivato nei 3 test perché `WAN 2` resta sempre attiva. |
+
+---
+
+## 10. Conclusioni
+Dai risultati raccolti nei tre esperimenti (`results/summary_comparison.csv` e grafici in `results/plots/`) emerge chiaramente che l'approccio **SD-WAN Overlay (Scenario B)** è superiore al **Legacy IPsec Active/Passive (Scenario A)** sotto tutti gli aspetti legati alla continuità del servizio e al rispetto dei requisiti applicativi (SLA):
+
+- **Abbattimento dei pacchetti persi e protezione dai *brownout***:
+  - **Test 1 (Solo Delay +60 ms)**: `0` ping persi (`0.0%`) con SD-WAN contro `17` persi (`14.2%`) con IPsec; inoltre SD-WAN evita la permanenza a `122–131 ms` instradando subito su `WAN 2` (`~75 ms`).
+  - **Test 2 (Solo Loss 20%)**: `3` ping persi (`2.5%`) con SD-WAN contro `32` persi (`26.7%`) con IPsec.
+  - **Test 3 (Delay + Loss)**: `1` ping perso (`0.8%`) con SD-WAN contro `27` persi (`22.5%`) con IPsec.
+- **Zero interruzioni sul guasto totale (`Link Down`)**: grazie al passaggio preventivo su `WAN 2` durante il *brownout* e ai tunnel Active/Active già negoziati, SD-WAN assorbe la caduta completa di `WAN 1` senza perdere alcun pacchetto nella fase `10–16 s`.
+- **Il compromesso sul rientro (`WAN 2 → WAN 1`)**:
+  - Osservando la fase di *Ripristino* (`16–24 s`), lo **Scenario B** rimane più a lungo sulla linea secondaria `WAN 2` (~`5 s` dopo il ripristino, rientrando intorno a `t = 21.0–21.6 s`), mentre lo **Scenario A** torna più rapidamente su `WAN 1` (`t ≈ 16.8–17.8 s`).
+  - Questo rientro più veloce di IPsec comporta però dei **rischi operativi**: se la linea primaria torna su in modo intermittente (*flapping*), un rientro immediato provoca continui switch e abbattimenti/rinegoziazioni del tunnel (con ulteriori perdite di pacchetti durante la transizione, come osservabile nei Test 2 e 3 in Scenario A).
+  - La maggiore permanenza su `WAN 2` in **SD-WAN** è invece una scelta conservativa voluta (svuotamento della finestra da `10` sonde + `3` verifiche consecutive sane): poiché su `WAN 2` il traffico sta già procedendo senza perdite (`0%` loss), il sistema privilegia la **stabilità della connessione** rispetto alla velocità di rientro, attendendo la certezza statistica che `WAN 1` sia davvero stabile — comportamento del tutto coerente con i timer di *hold-down* / *dampening* dei controller SD-WAN reali.

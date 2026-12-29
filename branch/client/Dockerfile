@@ -1,7 +1,7 @@
-# Immagine base Debian leggera (senza interfaccia grafica o pacchetti inutili)
+# Immagine base Debian leggera 
 FROM debian:bookworm-slim
 
-# Evita che apt-get chieda conferme interattive durante la build (non c'entra con il frontend web)
+# Evita che apt-get chieda conferme interattive durante la build 
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Aggiorna la lista pacchetti e installa solo i tool di rete essenziali:
